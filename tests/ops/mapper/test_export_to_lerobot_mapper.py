@@ -3,15 +3,17 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+
 import numpy as np
 
 from data_juicer.core.data import NestedDataset as Dataset
+from data_juicer.ops.mapper import export_to_lerobot_mapper as exporter
 from data_juicer.ops.mapper.export_to_lerobot_mapper import ExportToLeRobotMapper
 from data_juicer.utils.constant import Fields
 from data_juicer.utils.mm_utils import load_file_byte
 from data_juicer.utils.unittest_utils import DataJuicerTestCaseBase
-from unittest.mock import patch
-from data_juicer.ops.mapper import export_to_lerobot_mapper as exporter
 
 
 class ExportToLeRobotMapperTest(DataJuicerTestCaseBase):
@@ -165,6 +167,86 @@ class ExportToLeRobotMapperTest(DataJuicerTestCaseBase):
         # Check staging is cleaned up
         staging_dir = os.path.join(self.output_dir, 'staging')
         self.assertFalse(os.path.exists(staging_dir))
+
+    def _write_video(self, path):
+        import cv2
+
+        codec = "MJPG" if path.suffix.lower() in (".avi", ".mkv") else "mp4v"
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*codec), 10, (64, 48))
+        try:
+            self.assertTrue(writer.isOpened(), path)
+            for value in (0, 128):
+                writer.write(np.full((48, 64, 3), value, dtype=np.uint8))
+        finally:
+            writer.release()
+
+    def _stage_episode(self, op, uid, ext):
+        path = Path(op.staging_video_dir) / f"{uid}{ext}"
+        if path.suffix.lower() in (".mp4", ".avi", ".mkv"):
+            self._write_video(path)
+        else:
+            path.write_bytes(b"unsupported")
+        op._stage_parquet(np.zeros((2, 8)), np.zeros((2, 7)), uid)
+        op._stage_episode_meta(uid, 2, "pick", str(path))
+        return path
+
+    def test_finalize_video_extensions(self):
+        import cv2
+
+        for ext in (".mp4", ".avi", ".mkv", ".AVI"):
+            with self.subTest(ext=ext):
+                root = Path(tempfile.mkdtemp(dir=self.output_dir))
+                op = ExportToLeRobotMapper(output_dir=str(root))
+                source = root / f"input{ext}"
+                self._write_video(source)
+                result = op.process_single(self._make_sample(str(source), num_frames=2))
+                episode = result[Fields.meta]["lerobot_export"][0]
+                self.assertTrue(episode["video_path"].endswith(ext.lower()))
+                # Previously staged videos can still have the original uppercase suffix.
+                self._stage_episode(op, "x0", ext)
+
+                op.finalize_dataset(str(root), chunks_size=1)
+                info = json.loads((root / "meta/info.json").read_text())
+                self.assertTrue(info["video_path"].endswith(ext.lower()))
+                self.assertEqual(info["total_episodes"], 2)
+                self.assertEqual(info["total_videos"], info["total_episodes"])
+                self.assertFalse((root / "staging").exists())
+                for i in range(info["total_episodes"]):
+                    path = root / info["video_path"].format(
+                        episode_chunk=i, video_key="observation.images.image", episode_index=i
+                    )
+                    self.assertIn(path.name, os.listdir(path.parent))
+                    cap = cv2.VideoCapture(str(path))
+                    try:
+                        self.assertTrue(cap.read()[0], path)
+                    finally:
+                        cap.release()
+
+    def test_invalid_staged_videos_fail_before_publication(self):
+        for extensions, error in (
+            ((".mp4", ".avi"), r"Mixed video extensions.*x1.*\.avi.*\.mp4"),
+            ((".mp4", None), r"x1.*missing staged video.*x1\.mp4"),
+            ((None,), r"x0.*missing staged video.*x0\.mp4"),
+            ((".mov",), r"x0.*unsupported video extension.*\.mov"),
+        ):
+            with self.subTest(extensions=extensions):
+                root = Path(tempfile.mkdtemp(dir=self.output_dir))
+                op = ExportToLeRobotMapper(output_dir=str(root))
+                for i, ext in enumerate(extensions):
+                    path = self._stage_episode(op, f"x{i}", ext or ".mp4")
+                    if ext is None:
+                        path.unlink()
+
+                def staged_files():
+                    return {p: p.read_bytes() for p in (root / "staging").rglob("*") if p.is_file()}
+
+                before = staged_files()
+                with self.assertRaisesRegex(ValueError, error):
+                    op.finalize_dataset(str(root))
+                self.assertEqual(staged_files(), before)
+                self.assertFalse((root / "data").exists())
+                self.assertFalse((root / "videos").exists())
+                self.assertEqual(os.listdir(op.meta_dir), [])
 
     def _assert_finalized_indices(self, episode_frame_ids):
         """Check global row indices without changing video frame alignment."""

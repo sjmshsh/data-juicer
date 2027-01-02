@@ -21,6 +21,7 @@ pa = LazyLoader("pyarrow", "pyarrow")
 pq = LazyLoader("pyarrow.parquet", "pyarrow")
 
 DEFAULT_CHUNKS_SIZE = 1000
+SUPPORTED_VIDEO_EXTENSIONS = (".mp4", ".avi", ".mkv")
 
 
 @OPERATORS.register_module(OP_NAME)
@@ -108,7 +109,7 @@ class ExportToLeRobotMapper(Mapper):
                 with open(dst, "wb") as f:
                     f.write(video_source)
         else:
-            ext = os.path.splitext(video_source)[1] or ".mp4"
+            ext = (os.path.splitext(video_source)[1] or ".mp4").lower()
             dst = os.path.join(self.staging_video_dir, f"{ep_uuid}{ext}")
             if not os.path.exists(dst):
                 shutil.copy2(video_source, dst)
@@ -488,7 +489,7 @@ class ExportToLeRobotMapper(Mapper):
         video_path = None
         for root, _dirs, files in os.walk(video_base_dir):
             for f in sorted(files):
-                if f.endswith((".mp4", ".avi", ".mkv")):
+                if f.lower().endswith(SUPPORTED_VIDEO_EXTENSIONS):
                     video_path = os.path.join(root, f)
                     break
             if video_path:
@@ -566,6 +567,11 @@ class ExportToLeRobotMapper(Mapper):
         The StarVLA LIBERO map in `meta/modality.json` is only valid for
         8-dimensional states and 7-dimensional actions.
 
+        All episodes must have matching state/action dimensions and an
+        existing staged video file. The dataset must use a single video
+        extension (.mp4, .avi, or .mkv), ignoring case. Violations raise
+        ValueError before publishing any files or modifying staging.
+
         Steps:
           1. Collect all episode metadata fragments from staging
           2. Sort by UUID for deterministic ordering
@@ -601,8 +607,10 @@ class ExportToLeRobotMapper(Mapper):
         # 2. Sort for deterministic ordering
         episodes.sort(key=lambda e: e["uuid"])
 
-        # 3. Check all schemas before publishing any episode files.
+        # 3. Check all schemas and staged videos before publishing any episode files.
         feature_dims = None
+        dataset_video_ext = None
+        staged_videos = []
         task_to_index = {}
         global_frame_offset = 0
 
@@ -613,6 +621,29 @@ class ExportToLeRobotMapper(Mapper):
             if feature_dims is not None and feature_dims != dims:
                 raise ValueError(f"Episode {ep_uuid} has state/action dimensions {dims}, expected {feature_dims}")
             feature_dims = dims
+
+            raw_video_ext = ep.get("video_ext", ".mp4")
+            if raw_video_ext is None or raw_video_ext == "":
+                raw_video_ext = ".mp4"
+            if not isinstance(raw_video_ext, str):
+                raise ValueError(f"Episode {ep_uuid} has invalid video extension {raw_video_ext!r}, expected a string")
+            video_ext = raw_video_ext.lower()
+            if video_ext not in SUPPORTED_VIDEO_EXTENSIONS:
+                raise ValueError(
+                    f"Episode {ep_uuid} has unsupported video extension {raw_video_ext!r}, "
+                    f"expected one of {SUPPORTED_VIDEO_EXTENSIONS}"
+                )
+            # Older staging directories may retain the original extension case.
+            src_video = os.path.join(staging_video, f"{ep_uuid}{raw_video_ext}")
+            if not os.path.isfile(src_video):
+                raise ValueError(f"Episode {ep_uuid} is missing staged video {src_video}")
+            if dataset_video_ext is not None and dataset_video_ext != video_ext:
+                raise ValueError(
+                    "Mixed video extensions are not supported in a single LeRobot dataset. "
+                    f"Episode {ep_uuid} has {video_ext}, expected {dataset_video_ext}"
+                )
+            dataset_video_ext = video_ext
+            staged_videos.append(src_video)
 
             ep["episode_index"] = ep_idx
             ep["global_frame_offset"] = global_frame_offset
@@ -653,21 +684,15 @@ class ExportToLeRobotMapper(Mapper):
             dst_parquet = os.path.join(output_dir, "data", chunk_name, f"episode_{ep_idx:06d}.parquet")
             pq.write_table(table, dst_parquet)
 
-        # Keep staged videos intact until all episodes have compatible schemas.
         total_videos = 0
-        for ep in episodes:
-            ep_uuid = ep["uuid"]
+        for ep, src_video in zip(episodes, staged_videos):
             ep_idx = ep["episode_index"]
             chunk_name = f"chunk-{ep_idx // chunks_size:03d}"
-            # Move video file
-            video_ext = ep.get("video_ext", ".mp4")
-            src_video = os.path.join(staging_video, f"{ep_uuid}{video_ext}")
-            if os.path.exists(src_video):
-                dst_video = os.path.join(
-                    output_dir, "videos", chunk_name, "observation.images.image", f"episode_{ep_idx:06d}{video_ext}"
-                )
-                shutil.move(src_video, dst_video)
-                total_videos += 1
+            dst_video = os.path.join(
+                output_dir, "videos", chunk_name, "observation.images.image", f"episode_{ep_idx:06d}{dataset_video_ext}"
+            )
+            shutil.move(src_video, dst_video)
+            total_videos += 1
 
         # 6. Write episodes.jsonl
         episodes_path = os.path.join(meta_dir, "episodes.jsonl")
@@ -768,7 +793,9 @@ class ExportToLeRobotMapper(Mapper):
             "fps": fps,
             "splits": {"train": f"0:{total_episodes}"},
             "data_path": "data/chunk-{episode_chunk:03d}/" "episode_{episode_index:06d}.parquet",
-            "video_path": "videos/chunk-{episode_chunk:03d}/" "{video_key}/episode_{episode_index:06d}.mp4",
+            "video_path": (
+                f"videos/chunk-{{episode_chunk:03d}}/{{video_key}}/episode_{{episode_index:06d}}{dataset_video_ext}"
+            ),
             "features": features,
         }
 
